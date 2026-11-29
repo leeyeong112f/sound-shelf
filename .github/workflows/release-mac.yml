@@ -15,7 +15,8 @@ concurrency:
 
 jobs:
   release:
-    runs-on: macos-14
+    # macos-14 이미지는 GitHub 에서 내려가 "macos-14-arm64-us-default is not supported" 로 시작도 못 한다.
+    runs-on: macos-15
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
