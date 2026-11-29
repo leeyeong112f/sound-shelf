@@ -2102,9 +2102,15 @@ async function downloadToFile(url, destination, expectedSize, onProgress, { algo
   // idleMs 동안 한 바이트도 오지 않으면 끊고 알린다.
   const stalled = new AbortController();
   let idleTimer = null;
+  let source = null;
   const armIdle = () => {
     clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => stalled.abort(new Error(`다운로드가 ${Math.round(idleMs / 1000)}초 동안 멈췄습니다.`)), idleMs);
+    idleTimer = setTimeout(() => {
+      const reason = new Error(`다운로드가 ${Math.round(idleMs / 1000)}초 동안 멈췄습니다.`);
+      stalled.abort(reason);
+      // 본문 스트림이 abort 신호를 따르지 않아도 파이프라인이 끝나도록 직접 끊는다.
+      source?.destroy(reason);
+    }, idleMs);
   };
   armIdle();
   try {
@@ -2115,7 +2121,7 @@ async function downloadToFile(url, destination, expectedSize, onProgress, { algo
     const hash = crypto.createHash(algorithm);
     let received = 0;
     let lastPercent = -1;
-    const source = Readable.fromWeb(response.body);
+    source = Readable.fromWeb(response.body);
     source.on('data', (chunk) => {
       armIdle();
       hash.update(chunk);
