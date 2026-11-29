@@ -38,6 +38,7 @@ const {
   ROLES: PACK_ROLES, INTENSITIES: PACK_INTENSITIES, SYNC_MEETS: PACK_SYNC_MEETS, writeCatalogue
 } = require('./pack-metadata');
 const { analyzeEnvelope, measurementToEntryFields, parseEbur128 } = require('./audio-analysis');
+const SoundPacks = require('./sound-packs');
 const { buildPrompt: buildSuggestPrompt, extractJsonObject, findClaude, sanitizeSuggestion, suggestArgs } = require('./claude-suggest');
 
 const execFileAsync = promisify(execFile);
@@ -2095,25 +2096,51 @@ function fetchRelease(url, { signal } = {}) {
 }
 
 // 파일을 받으면서 sha512 를 같이 계산한다. 진행률은 퍼센트가 바뀔 때만 알린다.
-async function downloadToFile(url, destination, expectedSize, onProgress) {
-  const response = await fetchRelease(url, { signal: AbortSignal.timeout(30 * 60 * 1000) });
-  if (!response.ok || !response.body) throw new Error(`다운로드 응답 ${response.status}`);
-  const total = Number(response.headers.get('content-length')) || expectedSize || 0;
-  const hash = crypto.createHash('sha512');
-  let received = 0;
-  let lastPercent = -1;
-  const source = Readable.fromWeb(response.body);
-  source.on('data', (chunk) => {
-    hash.update(chunk);
-    received += chunk.length;
-    const percent = total ? Math.min(99, Math.floor((received / total) * 100)) : 0;
-    if (percent !== lastPercent) {
-      lastPercent = percent;
-      onProgress(percent);
-    }
-  });
-  await pipeline(source, fs.createWriteStream(destination));
-  return hash.digest('base64');
+// 사운드 팩은 공개 체크섬이 sha256(hex)이라 알고리즘·인코딩을 바꿀 수 있게 둔다.
+async function downloadToFile(url, destination, expectedSize, onProgress, { algorithm = 'sha512', encoding = 'base64', idleMs = 60 * 1000 } = {}) {
+  // 연결이 살아 있는 채 데이터만 멈추면 전체 제한(30분)까지 아무 말 없이 기다리게 된다.
+  // idleMs 동안 한 바이트도 오지 않으면 끊고 알린다.
+  const stalled = new AbortController();
+  let idleTimer = null;
+  let source = null;
+  const armIdle = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      const reason = new Error(`다운로드가 ${Math.round(idleMs / 1000)}초 동안 멈췄습니다.`);
+      stalled.abort(reason);
+      // 본문 스트림이 abort 신호를 따르지 않아도 파이프라인이 끝나도록 직접 끊는다.
+      source?.destroy(reason);
+    }, idleMs);
+  };
+  armIdle();
+  try {
+    const response = await fetchRelease(url, { signal: AbortSignal.any([stalled.signal, AbortSignal.timeout(30 * 60 * 1000)]) });
+    if (!response.ok || !response.body) throw new Error(`다운로드 응답 ${response.status}`);
+    const declared = Number(response.headers.get('content-length')) || 0;
+    const total = declared || expectedSize || 0;
+    const hash = crypto.createHash(algorithm);
+    let received = 0;
+    let lastPercent = -1;
+    source = Readable.fromWeb(response.body);
+    source.on('data', (chunk) => {
+      armIdle();
+      hash.update(chunk);
+      received += chunk.length;
+      const percent = total ? Math.min(99, Math.floor((received / total) * 100)) : 0;
+      if (percent !== lastPercent) {
+        lastPercent = percent;
+        onProgress(percent);
+      }
+    });
+    await pipeline(source, fs.createWriteStream(destination));
+    if (declared && received !== declared) throw new Error(`다운로드가 중간에 끊겼습니다 (${received}/${declared}바이트).`);
+    return hash.digest(encoding);
+  } catch (error) {
+    if (stalled.signal.aborted) throw stalled.signal.reason;
+    throw error;
+  } finally {
+    clearTimeout(idleTimer);
+  }
 }
 
 async function bundleVersion(bundlePath) {
@@ -2454,6 +2481,312 @@ ipcMain.handle('pack:update', async (_event, { id, edits } = {}) => {
 ipcMain.handle('pack:vocab', () => ({
   roles: PACK_ROLES, intensities: PACK_INTENSITIES, syncMeets: PACK_SYNC_MEETS, claudeAvailable: Boolean(findClaude())
 }));
+
+// ---- 사운드 팩 받기 (설정) ----
+// 목록의 팩을 내려받아 `<볼트>/사운드 팩/<팩>` 에 넣고 라이브러리에 등록한다. 받기·풀기·다듬기는 이 Mac 의
+// 임시 폴더에서 끝낸 뒤 완성된 폴더만 볼트로 옮긴다 — 볼트가 Google Drive 에 있어도 반쯤 풀린 파일이
+// 동기화되지 않게. 한 번에 한 팩만 받는다.
+let activePackInstall = null;
+
+function publishPackProgress(payload) {
+  mainWindow?.webContents.send('pack-progress', payload);
+}
+
+async function installedPackIds(root) {
+  const ids = new Set();
+  if (!root) return ids;
+  for (const pack of SoundPacks.PACKS) {
+    const marker = path.join(SoundPacks.packFolderPath(root, pack), SoundPacks.PACK_MARKER_FILE);
+    if (fs.existsSync(marker)) ids.add(pack.id);
+  }
+  return ids;
+}
+
+async function soundPackCatalog() {
+  const root = activeVaultRoot();
+  const presentPackNames = new Set([...packIndex.packs.values()].map(({ pack }) => pack?.packName).filter(Boolean));
+  return {
+    vaultOpen: Boolean(root),
+    packs: SoundPacks.publicCatalog({ installedIds: await installedPackIds(root), presentPackNames, activeId: activePackInstall })
+  };
+}
+
+async function fetchJson(url) {
+  const response = await fetchRelease(url, { signal: AbortSignal.timeout(30000) });
+  if (!response.ok) throw new Error(`팩 정보 응답 ${response.status} (${url})`);
+  return response.json();
+}
+
+async function sha256OfFile(filePath) {
+  const hash = crypto.createHash('sha256');
+  await pipeline(fs.createReadStream(filePath), hash);
+  return hash.digest('hex');
+}
+
+// GitHub 압축 파일: 맨 위 폴더 하나를 팩 폴더로 쓴다. sound-sfx 는 폴더 이름의 영어 부분만 남긴다.
+async function prepareGithubArchivePack(pack, extractDir) {
+  const top = SoundPacks.archiveRoot(await fsp.readdir(extractDir));
+  if (!top) throw new Error('내려받은 압축 파일의 구조가 예상과 다릅니다.');
+  const packDir = path.join(extractDir, top);
+  if (!fs.existsSync(path.join(packDir, 'sounds.json'))) throw new Error('내려받은 팩에 sounds.json 이 없습니다.');
+  if (pack.source.englishFolders) {
+    const renames = new Map();
+    for (const entry of await fsp.readdir(packDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const original = entry.name.normalize('NFC');
+      const renamed = SoundPacks.englishFolderName(original);
+      if (renamed === original || fs.existsSync(path.join(packDir, renamed))) continue;
+      await fsp.rename(path.join(packDir, entry.name), path.join(packDir, renamed));
+      renames.set(original, renamed);
+    }
+    if (renames.size) {
+      const read = await readPackFile(path.join(packDir, 'sounds.json'));
+      await fsp.writeFile(path.join(packDir, 'sounds.json'), `${JSON.stringify(SoundPacks.renameTopFolders(read.json, renames), null, 2)}\n`, 'utf8');
+    }
+  }
+  return packDir;
+}
+
+// Oculus 팩: 평평하게 든 WAV 를 SHA256SUMS 로 확인하고, index/*.json 으로 sounds.json 을 만들며
+// UCS 카테고리 폴더로 나눠 넣는다.
+// 압축 안의 SHA256SUMS 로 파일을 하나씩 확인한다 (Meta Open Sound 릴리스 공통).
+async function verifyPackSums(pack, packDir) {
+  const sumsPath = path.join(packDir, 'SHA256SUMS');
+  if (!fs.existsSync(sumsPath)) throw new Error('내려받은 팩에 SHA256SUMS 가 없습니다.');
+  const sums = SoundPacks.parseSha256Sums(await fsp.readFile(sumsPath, 'utf8'));
+  let checked = 0;
+  for (const [file, expected] of sums) {
+    const filePath = path.join(packDir, file);
+    if (path.relative(packDir, filePath).startsWith('..')) continue;
+    if (!fs.existsSync(filePath)) throw new Error(`팩 파일이 빠졌습니다: ${file}`);
+    if (await sha256OfFile(filePath) !== expected) throw new Error(`팩 파일이 손상됐습니다: ${file}`);
+    checked += 1;
+    if (checked % 50 === 0) publishPackProgress({ id: pack.id, phase: 'verify', percent: Math.floor((checked / sums.size) * 100), message: `파일 확인 중 ${checked}/${sums.size}` });
+  }
+}
+
+// Meta 악기 팩: 파일 이름(음·줄·세기)으로 sounds.json 을 만든다. SFZ 가 같은 폴더를 가리키므로 파일은 옮기지 않는다.
+async function prepareMetaInstrumentPack(pack, extractDir) {
+  await verifyPackSums(pack, extractDir);
+  const wavs = (await fsp.readdir(extractDir)).filter((name) => name.toLowerCase().endsWith('.wav')).sort();
+  if (!wavs.length) throw new Error('내려받은 팩에 WAV 파일이 없습니다.');
+  const json = SoundPacks.metaInstrumentSoundsJson(pack, wavs);
+  await fsp.writeFile(path.join(extractDir, 'sounds.json'), `${JSON.stringify(json, null, 2)}\n`, 'utf8');
+  return extractDir;
+}
+
+async function prepareOculusPack(pack, extractDir) {
+  const packDir = extractDir;
+  await verifyPackSums(pack, packDir);
+  publishPackProgress({ id: pack.id, phase: 'metadata', percent: 0, message: '소리 설명(index)을 받는 중' });
+  const indexes = [];
+  for (const category of pack.source.categories) indexes.push(await fetchJson(`${pack.source.indexBase}${category}.json`));
+  const { json, layout } = SoundPacks.oculusSoundsJson(indexes, { attribution: pack.attribution });
+  for (const [file, relative] of layout) {
+    const from = path.join(packDir, file);
+    if (!fs.existsSync(from)) continue;
+    const to = path.join(packDir, ...relative.split('/'));
+    await fsp.mkdir(path.dirname(to), { recursive: true });
+    await fsp.rename(from, to);
+  }
+  // index 에 없는 WAV 가 있으면 sounds.json 없이 '기타' 폴더에 둔다(라이브러리에는 그대로 등록된다).
+  for (const entry of await fsp.readdir(packDir, { withFileTypes: true })) {
+    if (entry.isFile() && AUDIO_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+      await fsp.mkdir(path.join(packDir, '기타'), { recursive: true });
+      await fsp.rename(path.join(packDir, entry.name), path.join(packDir, '기타', entry.name));
+    }
+  }
+  await fsp.writeFile(path.join(packDir, 'sounds.json'), `${JSON.stringify(json, null, 2)}\n`, 'utf8');
+  return packDir;
+}
+
+async function installSoundPack(id) {
+  const pack = SoundPacks.findPack(id);
+  if (!pack) throw new Error('목록에 없는 팩입니다.');
+  if (pack.source.type === 'manual') throw new Error('이 팩은 공식 페이지에서 받은 뒤 "받은 파일 가져오기"로 넣어 주세요.');
+  if (activePackInstall) throw new Error('다른 팩을 받는 중입니다. 끝난 뒤 다시 눌러 주세요.');
+  const root = activeVaultRoot();
+  if (!root) throw new Error('먼저 사운드 볼트를 열어 주세요.');
+  const target = SoundPacks.packFolderPath(root, pack);
+  if (fs.existsSync(target)) throw new Error(`이미 "${SoundPacks.PACK_PARENT_FOLDER}/${pack.folder}" 폴더가 있습니다. 지운 뒤 다시 받아 주세요.`);
+
+  const workDir = path.join(app.getPath('userData'), 'pack-downloads', `${pack.id}-${crypto.randomUUID()}`);
+  activePackInstall = pack.id;
+  try {
+    // 압축 파일 + 풀린 파일 + 볼트로 옮길 복사본까지 넉넉히 본다.
+    const needed = pack.approxBytes * 3;
+    for (const where of [app.getPath('userData'), root]) {
+      const stat = await fsp.statfs(where).catch(() => null);
+      if (stat && stat.bavail * stat.bsize < needed) {
+        throw new Error(`저장 공간이 부족합니다. ${Math.ceil(needed / 1024 / 1024)}MB 정도 비워 주세요 (${where}).`);
+      }
+    }
+    await fsp.mkdir(workDir, { recursive: true });
+    const zipPath = path.join(workDir, 'pack.zip');
+    publishPackProgress({ id: pack.id, phase: 'download', percent: 0, message: `${pack.name} 내려받는 중 0%` });
+    // 큰 파일은 중간에 멈추거나 끊기는 일이 있어 한 번은 처음부터 다시 받는다.
+    let digest;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        digest = await downloadToFile(SoundPacks.downloadUrlOf(pack), zipPath, pack.source.bytes || pack.approxBytes, (percent) => {
+          publishPackProgress({ id: pack.id, phase: 'download', percent, message: `${pack.name} 내려받는 중 ${percent}%${attempt > 1 ? ' (다시 받는 중)' : ''}` });
+        }, { algorithm: 'sha256', encoding: 'hex' });
+        if (pack.source.sha256 && digest !== pack.source.sha256) throw new Error('내려받은 파일의 체크섬이 맞지 않습니다.');
+        break;
+      } catch (error) {
+        await fsp.rm(zipPath, { force: true });
+        if (attempt >= 2) throw new Error(`${error.message} 잠시 뒤 다시 눌러 주세요.`);
+        publishPackProgress({ id: pack.id, phase: 'download', percent: 0, message: `${error.message} 다시 받는 중…` });
+      }
+    }
+
+    publishPackProgress({ id: pack.id, phase: 'extract', percent: 100, message: '압축을 푸는 중' });
+    const extractDir = path.join(workDir, 'extract');
+    await fsp.mkdir(extractDir, { recursive: true });
+    await execFileAsync('/usr/bin/ditto', ['-x', '-k', zipPath, extractDir]);
+    await fsp.rm(zipPath, { force: true });
+
+    const prepare = { oculus: prepareOculusPack, 'meta-instrument': prepareMetaInstrumentPack }[pack.source.type] || prepareGithubArchivePack;
+    const packDir = await prepare(pack, extractDir);
+    for (const name of await fsp.readdir(packDir)) {
+      if (name.startsWith('.')) await fsp.rm(path.join(packDir, name), { recursive: true, force: true });
+    }
+    await fsp.writeFile(path.join(packDir, SoundPacks.PACK_MARKER_FILE), `${JSON.stringify(SoundPacks.markerOf(pack), null, 2)}\n`, 'utf8');
+    await execFileAsync('/usr/bin/xattr', ['-dr', 'com.apple.quarantine', packDir]).catch(() => {});
+
+    publishPackProgress({ id: pack.id, phase: 'register', percent: 100, message: '볼트로 옮기고 등록하는 중' });
+    return await withLocalMutation(async () => {
+      if (fs.existsSync(target)) throw new Error(`이미 "${SoundPacks.PACK_PARENT_FOLDER}/${pack.folder}" 폴더가 있습니다.`);
+      await fsp.mkdir(path.dirname(target), { recursive: true });
+      await moveDirectory(packDir, target);
+      refreshFolderWatchers();
+      const result = await indexFiles(await walkAudioFiles(target), { allowRestore: true });
+      await refreshPackIndex();
+      return { ...result, installedPack: { id: pack.id, name: pack.name, folder: `${SoundPacks.PACK_PARENT_FOLDER}/${pack.folder}` } };
+    });
+  } finally {
+    activePackInstall = null;
+    await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    publishPackProgress({ id: pack.id, phase: 'done' });
+  }
+}
+
+// 자동으로 받을 수 없는 팩(Sonniss·BBC): 사람이 공식 페이지에서 받은 zip·오디오 파일·폴더를 골라
+// `<볼트>/사운드 팩/<팩>` 에 풀어 모은다. 여러 번 나눠 가져와도 같은 폴더에 합친다 (이름이 겹치면 번호를 붙인다).
+// 원본 zip·파일은 건드리지 않는다 (Sonniss 조각을 다시 풀 일이 있을 수 있다).
+async function importManualPackFiles(pack, selectedPaths) {
+  const root = activeVaultRoot();
+  if (!root) throw new Error('먼저 사운드 볼트를 열어 주세요.');
+  const target = SoundPacks.packFolderPath(root, pack);
+  const workDir = path.join(app.getPath('userData'), 'pack-downloads', `${pack.id}-${crypto.randomUUID()}`);
+  activePackInstall = pack.id;
+  const skipped = [];
+  try {
+    const staged = path.join(workDir, 'staged');
+    await fsp.mkdir(staged, { recursive: true });
+    let index = 0;
+    for (const selected of selectedPaths) {
+      index += 1;
+      const name = path.basename(selected);
+      const stat = await fsp.stat(selected).catch(() => null);
+      publishPackProgress({ id: pack.id, phase: 'extract', percent: Math.floor((index / selectedPaths.length) * 100), message: `${index}/${selectedPaths.length} · ${name}` });
+      if (!stat) { skipped.push(name); continue; }
+      if (stat.isDirectory()) {
+        await fsp.cp(selected, uniqueDestination(staged, name), { recursive: true, errorOnExist: true, force: false });
+      } else if (/\.zip$/i.test(name)) {
+        const extractDir = path.join(workDir, `extract-${index}`);
+        await fsp.mkdir(extractDir, { recursive: true });
+        try {
+          await execFileAsync('/usr/bin/ditto', ['-x', '-k', selected, extractDir]);
+        } catch {
+          skipped.push(`${name} (압축을 풀지 못함 — 여러 조각으로 된 하나의 압축이면 조각을 모두 같은 폴더에 둔 뒤 Finder 에서 풀고 폴더를 골라 주세요)`);
+          continue;
+        }
+        for (const entry of await fsp.readdir(extractDir)) {
+          if (entry === '__MACOSX' || entry.startsWith('.')) continue;
+          await mergeInto(path.join(extractDir, entry), path.join(staged, entry));
+        }
+      } else if (AUDIO_EXTENSIONS.has(path.extname(name).toLowerCase())) {
+        await fsp.copyFile(selected, uniqueDestination(staged, name));
+      } else {
+        skipped.push(name);
+      }
+    }
+    const marker = path.join(staged, SoundPacks.PACK_MARKER_FILE);
+    if (!fs.existsSync(path.join(target, SoundPacks.PACK_MARKER_FILE))) {
+      await fsp.writeFile(marker, `${JSON.stringify({ ...SoundPacks.markerOf(pack), attribution: pack.attribution || '' }, null, 2)}\n`, 'utf8');
+    }
+    await execFileAsync('/usr/bin/xattr', ['-dr', 'com.apple.quarantine', staged]).catch(() => {});
+    publishPackProgress({ id: pack.id, phase: 'register', percent: 100, message: '볼트로 옮기고 등록하는 중' });
+    return await withLocalMutation(async () => {
+      await fsp.mkdir(target, { recursive: true });
+      const moved = [];
+      for (const entry of await fsp.readdir(staged)) {
+        const destination = path.join(target, entry);
+        await mergeInto(path.join(staged, entry), destination);
+        moved.push(destination);
+      }
+      refreshFolderWatchers();
+      const files = [];
+      for (const item of moved) {
+        const stat = await fsp.stat(item).catch(() => null);
+        if (stat?.isDirectory()) files.push(...await walkAudioFiles(item));
+        else if (stat?.isFile() && AUDIO_EXTENSIONS.has(path.extname(item).toLowerCase())) files.push(item);
+      }
+      const result = await indexFiles(files, { allowRestore: true });
+      await refreshPackIndex();
+      return { ...result, installedPack: { id: pack.id, name: pack.name, folder: `${SoundPacks.PACK_PARENT_FOLDER}/${pack.folder}`, skipped } };
+    });
+  } finally {
+    activePackInstall = null;
+    await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+    publishPackProgress({ id: pack.id, phase: 'done' });
+  }
+}
+
+async function moveDirectoryOrFile(source, destination) {
+  const stat = await fsp.stat(source);
+  if (stat.isDirectory()) await moveDirectory(source, destination);
+  else await moveFile(source, destination);
+}
+
+// 같은 이름 폴더는 합치고, 같은 이름 파일만 번호를 붙여 옮긴다. 여러 조각 zip 이 같은 맨 위 폴더를 쓸 때.
+async function mergeInto(source, destination) {
+  const sourceStat = await fsp.stat(source);
+  const destinationStat = await fsp.stat(destination).catch(() => null);
+  if (!destinationStat) return moveDirectoryOrFile(source, destination);
+  if (sourceStat.isDirectory() && destinationStat.isDirectory()) {
+    for (const entry of await fsp.readdir(source)) await mergeInto(path.join(source, entry), path.join(destination, entry));
+    await fsp.rm(source, { recursive: true, force: true });
+    return;
+  }
+  return moveDirectoryOrFile(source, uniqueDestination(path.dirname(destination), path.basename(destination)));
+}
+
+ipcMain.handle('packs:import', async (_event, { id } = {}) => {
+  const pack = SoundPacks.findPack(id);
+  if (!pack || pack.source.type !== 'manual') throw new Error('가져오기를 쓰는 팩이 아닙니다.');
+  if (activePackInstall) throw new Error('다른 팩을 받는 중입니다. 끝난 뒤 다시 눌러 주세요.');
+  if (!activeVaultRoot()) throw new Error('먼저 사운드 볼트를 열어 주세요.');
+  // 파일 선택 창은 기다림이 길 수 있어 withLocalMutation 밖에 둔다.
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: `${pack.name}: 받은 zip·오디오 파일 또는 폴더 선택`,
+    buttonLabel: '가져오기',
+    properties: ['openFile', 'openDirectory', 'multiSelections']
+  });
+  if (result.canceled || !result.filePaths.length) return null;
+  return importManualPackFiles(pack, result.filePaths);
+});
+
+ipcMain.handle('packs:list', () => soundPackCatalog());
+ipcMain.handle('packs:install', (_event, { id } = {}) => installSoundPack(id));
+// 목록에 적어 둔 주소만 연다. 렌더러가 보낸 임의 URL 은 받지 않는다.
+ipcMain.handle('packs:open-homepage', async (_event, { id } = {}) => {
+  const pack = SoundPacks.findPack(id);
+  if (!pack) return false;
+  await shell.openExternal(pack.homepage);
+  return true;
+});
 
 // 폼의 '측정': 들리는 구간·최대 지점·온셋·맞출 지점 제안·레벨. 긴 파일은 앞 2분만 본다.
 async function measureSoundFile(filePath) {
