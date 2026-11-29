@@ -2524,8 +2524,8 @@ async function prepareGithubArchivePack(pack, extractDir) {
 
 // Oculus 팩: 평평하게 든 WAV 를 SHA256SUMS 로 확인하고, index/*.json 으로 sounds.json 을 만들며
 // UCS 카테고리 폴더로 나눠 넣는다.
-async function prepareOculusPack(pack, extractDir) {
-  const packDir = extractDir;
+// 압축 안의 SHA256SUMS 로 파일을 하나씩 확인한다 (Meta Open Sound 릴리스 공통).
+async function verifyPackSums(pack, packDir) {
   const sumsPath = path.join(packDir, 'SHA256SUMS');
   if (!fs.existsSync(sumsPath)) throw new Error('내려받은 팩에 SHA256SUMS 가 없습니다.');
   const sums = SoundPacks.parseSha256Sums(await fsp.readFile(sumsPath, 'utf8'));
@@ -2538,6 +2538,21 @@ async function prepareOculusPack(pack, extractDir) {
     checked += 1;
     if (checked % 50 === 0) publishPackProgress({ id: pack.id, phase: 'verify', percent: Math.floor((checked / sums.size) * 100), message: `파일 확인 중 ${checked}/${sums.size}` });
   }
+}
+
+// Meta 악기 팩: 파일 이름(음·줄·세기)으로 sounds.json 을 만든다. SFZ 가 같은 폴더를 가리키므로 파일은 옮기지 않는다.
+async function prepareMetaInstrumentPack(pack, extractDir) {
+  await verifyPackSums(pack, extractDir);
+  const wavs = (await fsp.readdir(extractDir)).filter((name) => name.toLowerCase().endsWith('.wav')).sort();
+  if (!wavs.length) throw new Error('내려받은 팩에 WAV 파일이 없습니다.');
+  const json = SoundPacks.metaInstrumentSoundsJson(pack, wavs);
+  await fsp.writeFile(path.join(extractDir, 'sounds.json'), `${JSON.stringify(json, null, 2)}\n`, 'utf8');
+  return extractDir;
+}
+
+async function prepareOculusPack(pack, extractDir) {
+  const packDir = extractDir;
+  await verifyPackSums(pack, packDir);
   publishPackProgress({ id: pack.id, phase: 'metadata', percent: 0, message: '소리 설명(index)을 받는 중' });
   const indexes = [];
   for (const category of pack.source.categories) indexes.push(await fetchJson(`${pack.source.indexBase}${category}.json`));
@@ -2594,9 +2609,8 @@ async function installSoundPack(id) {
     await execFileAsync('/usr/bin/ditto', ['-x', '-k', zipPath, extractDir]);
     await fsp.rm(zipPath, { force: true });
 
-    const packDir = pack.source.type === 'oculus'
-      ? await prepareOculusPack(pack, extractDir)
-      : await prepareGithubArchivePack(pack, extractDir);
+    const prepare = { oculus: prepareOculusPack, 'meta-instrument': prepareMetaInstrumentPack }[pack.source.type] || prepareGithubArchivePack;
+    const packDir = await prepare(pack, extractDir);
     for (const name of await fsp.readdir(packDir)) {
       if (name.startsWith('.')) await fsp.rm(path.join(packDir, name), { recursive: true, force: true });
     }

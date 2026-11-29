@@ -2,8 +2,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const {
-  PACKS, archiveRoot, downloadUrlOf, englishFolderName, findPack, oculusSoundsJson, packFolderPath,
-  parseSha256Sums, publicCatalog, renameTopFolders
+  PACKS, archiveRoot, downloadUrlOf, englishFolderName, findPack, metaInstrumentSoundsJson, oculusSoundsJson, packFolderPath,
+  parseInstrumentFile, parseSha256Sums, publicCatalog, renameTopFolders
 } = require('../src/sound-packs');
 const { detectFormat, indexPack, validateEntry } = require('../src/pack-metadata');
 
@@ -129,4 +129,28 @@ test('oculusSoundsJson skips takes it already placed and sounds without takes', 
   duplicate.sounds.push({ id: 'empty', takes: [] });
   const { json } = oculusSoundsJson([UI_INDEX, duplicate]);
   assert.equal(json.sounds.length, 1);
+});
+
+test('parseInstrumentFile reads note, string, velocity layer and style', () => {
+  assert.deepEqual(parseInstrumentFile('INSPiano_Vel02_Cs4_01.wav'), { string: '', velocity: 2, style: '', note: 'C#4', pitchClass: 'C#' });
+  assert.deepEqual(parseInstrumentFile('INSGuitarNylon_StringHighE_Vel03Pick_B5_01.wav'), { string: 'HighE', velocity: 3, style: 'Pick', note: 'B5', pitchClass: 'B' });
+  assert.equal(parseInstrumentFile('INSGuitarSteel_StringLowE_Vel01_Gs3_01.wav').note, 'G#3');
+  assert.equal(parseInstrumentFile('README.wav'), null);
+});
+
+test('metaInstrumentSoundsJson describes each sample for search and the pack panel', () => {
+  const pack = findPack('meta-nylon-guitar');
+  const files = ['INSGuitarNylon_StringA_Vel01Finger_A2_01.wav', 'INSGuitarNylon_StringA_Vel02Pick_A2_01.wav',
+    'INSGuitarNylon_StringA_Vel03Pick_A2_01.wav', 'odd-name.wav'];
+  const json = metaInstrumentSoundsJson(pack, files);
+  assert.equal(detectFormat(json), 'sounds');
+  const [soft, medium, hard, odd] = json.sounds;
+  assert.equal(soft.name, '나일론 기타 A2 · 5번 줄(A) · 핑거 · 세기 1/3');
+  assert.equal(soft.category, '나일론 기타 / 5번 줄(A)');
+  assert.equal(soft.key, 'A2');
+  assert.deepEqual([soft.intensity, medium.intensity, hard.intensity], ['soft', 'medium', 'hard']);
+  assert.ok(soft.tags.includes('핑거') && soft.tags.includes('A2') && soft.tags.includes('악기'));
+  assert.equal(odd.file, 'odd-name.wav');
+  for (const entry of json.sounds) assert.deepEqual(validateEntry(entry, entry.file), []);
+  assert.equal(pack.source.url, 'https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-nylon-guitar-v1.0.0/meta-open-sound-meta-nylon-guitar-wav.zip');
 });

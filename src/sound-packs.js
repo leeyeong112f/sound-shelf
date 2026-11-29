@@ -72,8 +72,51 @@ const PACKS = [
     homepage: 'https://github.com/ashrafatam96/sound-sfx',
     knownPackNames: ['sound-sfx'],
     source: { type: 'github-archive', repo: 'ashrafatam96/sound-sfx', commit: '9eed9ab10a7f72be4d95f06c04653ffedefc6d42', englishFolders: true }
-  }
+  },
+  metaInstrumentPack({
+    id: 'meta-piano', name: 'Meta Piano', label: '피아노', bytes: 752311261, count: 352,
+    sha256: '0536f29ea2342fe63571d3031e9c8edde2558f6abf7f31ebc866dee3a635bf60',
+    description: '88건반(A0–C8) 업라이트 피아노를 한 음씩, 세기 4단계로 녹음한 악기 샘플. 영상에 피아노 한 음·화음 포인트를 넣거나, 함께 든 SFZ 로 샘플러에서 연주할 때.'
+  }),
+  metaInstrumentPack({
+    id: 'meta-nylon-guitar', name: 'Meta Nylon Guitar', label: '나일론 기타', bytes: 423127309, count: 348,
+    sha256: 'e7fa168b97a72ecc1257917f85cb524fe7c2e1f098dfdcaf8f5c0e29cabe768e',
+    description: '클래식(나일론) 기타 E2–B5 를 줄마다 한 음씩, 핑거·가벼운 피크·센 피크 3단계로 녹음한 악기 샘플. SFZ 포함.'
+  }),
+  metaInstrumentPack({
+    id: 'meta-steel-guitar', name: 'Meta Steel Guitar', label: '스틸 기타', bytes: 663385210, count: 375,
+    sha256: 'caaa8a9c07217f4a82d1dfd9f5657c286155464b66bf4dd27797811c2558a909',
+    description: '어쿠스틱(스틸) 기타 E2–C6 를 줄마다 반음씩, 세기 3단계로 녹음한 악기 샘플. SFZ 포함.'
+  })
 ];
+
+// Meta Open Sound 의 악기 팩(CC0). 릴리스 WAV zip 은 WAV·SFZ·LICENSE·SHA256SUMS 가 한 폴더에 평평하게 든다.
+// SFZ 가 같은 폴더의 파일 이름으로 샘플을 가리키므로 폴더를 나누지 않는다.
+function metaInstrumentPack({ id, name, label, bytes, count, sha256, description }) {
+  const tag = `${id}-v1.0.0`;
+  return {
+    id,
+    name,
+    publisher: 'Meta (Creative Audio 팀)',
+    folder: name,
+    count,
+    quality: 'WAV 48kHz · 24bit · 악기 샘플',
+    approxBytes: bytes,
+    license: 'CC0-1.0',
+    licenseLabel: 'CC0 · 출처 표기 불필요',
+    description,
+    homepage: `https://github.com/facebookincubator/Meta-open-sound/tree/main/systems/instruments/${id}`,
+    knownPackNames: [name],
+    source: {
+      type: 'meta-instrument',
+      url: `https://github.com/facebookincubator/Meta-open-sound/releases/download/${tag}/meta-open-sound-${id}-wav.zip`,
+      sha256,
+      bytes,
+      tag,
+      instrument: label
+    }
+  };
+}
 
 function findPack(id) {
   return PACKS.find((pack) => pack.id === id) || null;
@@ -86,7 +129,7 @@ function downloadUrlOf(pack) {
 }
 
 function versionOf(pack) {
-  return pack.source.commit || OCULUS_TAG;
+  return pack.source.commit || pack.source.tag || OCULUS_TAG;
 }
 
 function packFolderPath(vaultRoot, pack) {
@@ -229,6 +272,62 @@ function oculusSoundsJson(indexes, { attribution = OCULUS_ATTRIBUTION } = {}) {
   };
 }
 
+const NOTE_NAMES = { C: 'C', Cs: 'C#', D: 'D', Ds: 'D#', E: 'E', F: 'F', Fs: 'F#', G: 'G', Gs: 'G#', A: 'A', As: 'A#', B: 'B' };
+const STRING_LABELS = { LowE: '6번 줄(E)', A: '5번 줄(A)', D: '4번 줄(D)', G: '3번 줄(G)', B: '2번 줄(B)', HighE: '1번 줄(E)' };
+const STYLE_LABELS = { Finger: '핑거', Pick: '피크' };
+
+// "INSPiano_Vel02_Cs4_01.wav" / "INSGuitarNylon_StringA_Vel01Finger_A2_01.wav" → 부분들. 형식이 다르면 null.
+function parseInstrumentFile(fileName) {
+  const match = /^INS[A-Za-z]+(?:_String(LowE|HighE|A|D|G|B))?_Vel(\d+)(Finger|Pick)?_([A-G]s?)(-?\d)_(\d+)\.wav$/i.exec(String(fileName || ''));
+  if (!match) return null;
+  const [, string, velocity, style, pitch, octave] = match;
+  return { string: string || '', velocity: Number(velocity), style: style || '', note: `${NOTE_NAMES[pitch] || pitch}${octave}`, pitchClass: NOTE_NAMES[pitch] || pitch };
+}
+
+function intensityOfLayer(layer, layers) {
+  if (layers <= 1) return 'medium';
+  if (layer <= 1) return 'soft';
+  if (layer >= layers) return 'hard';
+  return 'medium';
+}
+
+// 악기 팩 WAV 이름 목록 → sounds.json. 음 이름·줄·세기를 검색과 팩 정보 칸에 쓸 수 있게 풀어 쓴다.
+function metaInstrumentSoundsJson(pack, fileNames) {
+  const parsed = fileNames.map((file) => ({ file, info: parseInstrumentFile(file) }));
+  const layers = Math.max(1, ...parsed.filter(({ info }) => info).map(({ info }) => info.velocity));
+  const label = pack.source.instrument;
+  const sounds = parsed.map(({ file, info }) => {
+    if (!info) {
+      return { id: file.replace(/\.[^.]+$/, ''), name: file.replace(/\.[^.]+$/, ''), category: label, file, description: `${label} 샘플.`, tags: [label, 'instrument'], role: 'music', license: 'CC0-1.0' };
+    }
+    const stringLabel = STRING_LABELS[info.string] || '';
+    const styleLabel = STYLE_LABELS[info.style] || '';
+    const layerLabel = `세기 ${info.velocity}/${layers}`;
+    const detail = [stringLabel, styleLabel, layerLabel].filter(Boolean).join(' · ');
+    return {
+      id: file.replace(/\.[^.]+$/, ''),
+      name: `${label} ${info.note} · ${detail}`,
+      category: stringLabel ? `${label} / ${stringLabel}` : label,
+      file,
+      description: `${label} ${info.note} 한 음 (${detail}). 48kHz/24bit 원본.`,
+      tags: [...new Set([label, pack.name.replace(/^Meta\s+/, '').toLowerCase(), 'instrument', '악기', info.note, info.pitchClass,
+        stringLabel, styleLabel, info.style.toLowerCase()].filter(Boolean))],
+      key: info.note,
+      role: 'music',
+      intensity: intensityOfLayer(info.velocity, layers),
+      license: 'CC0-1.0'
+    };
+  });
+  return {
+    name: pack.name,
+    version: pack.source.tag,
+    homepage: pack.homepage,
+    license: 'CC0-1.0',
+    description: `Meta Open Sound 의 ${label} 샘플. 파일 이름(음·줄·세기)으로 Sound Shelf 가 만든 목록. 샘플러용 매핑은 옆의 .sfz.`,
+    sounds
+  };
+}
+
 function markerOf(pack, now = new Date()) {
   return { id: pack.id, name: pack.name, version: versionOf(pack), license: pack.license, installedAt: now.toISOString(), homepage: pack.homepage };
 }
@@ -243,6 +342,8 @@ module.exports = {
   englishFolderName,
   findPack,
   markerOf,
+  metaInstrumentSoundsJson,
+  parseInstrumentFile,
   oculusSoundsJson,
   packFolderPath,
   parseSha256Sums,
