@@ -24,6 +24,7 @@ contextBridge.exposeInMainWorld('soundLibrary', {
   suggestPackEntry: (payload) => ipcRenderer.invoke('pack:suggest', payload),
   listSoundPacks: () => ipcRenderer.invoke('packs:list'),
   installSoundPack: (id) => ipcRenderer.invoke('packs:install', { id }),
+  importSoundPackFiles: (id) => ipcRenderer.invoke('packs:import', { id }),
   openSoundPackHomepage: (id) => ipcRenderer.invoke('packs:open-homepage', { id }),
   onPackProgress: (callback) => ipcRenderer.on('pack-progress', (_event, payload) => callback(payload)),
   renameSound: (payload) => ipcRenderer.invoke('library:rename', payload),

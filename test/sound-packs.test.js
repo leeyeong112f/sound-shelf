@@ -39,6 +39,7 @@ test('catalog ids are unique and every pack pins its source', () => {
   assert.equal(new Set(PACKS.map((pack) => pack.id)).size, PACKS.length);
   for (const pack of PACKS) {
     assert.ok(pack.homepage.startsWith('https://'));
+    if (pack.source.type === 'manual') continue;
     assert.ok(downloadUrlOf(pack).startsWith('https://'));
     if (pack.source.type === 'github-archive') assert.match(pack.source.commit, /^[0-9a-f]{40}$/);
     else assert.match(pack.source.sha256, /^[0-9a-f]{64}$/);
@@ -153,4 +154,16 @@ test('metaInstrumentSoundsJson describes each sample for search and the pack pan
   assert.equal(odd.file, 'odd-name.wav');
   for (const entry of json.sounds) assert.deepEqual(validateEntry(entry, entry.file), []);
   assert.equal(pack.source.url, 'https://github.com/facebookincubator/Meta-open-sound/releases/download/meta-nylon-guitar-v1.0.0/meta-open-sound-meta-nylon-guitar-wav.zip');
+});
+
+test('manual packs (Sonniss, BBC) are marked for import and carry their licence limits', () => {
+  const catalog = publicCatalog();
+  const bbc = catalog.find((pack) => pack.id === 'bbc-sound-effects');
+  const sonniss = catalog.find((pack) => pack.id === 'sonniss-gdc');
+  assert.equal(bbc.manual, true);
+  assert.equal(sonniss.manual, true);
+  assert.match(bbc.licenseLabel, /상업 사용 불가/);
+  assert.match(sonniss.licenseLabel, /재배포/);
+  assert.ok(bbc.sizeNote && sonniss.sizeNote);
+  assert.equal(catalog.find((pack) => pack.id === 'sfx-kit').manual, false);
 });

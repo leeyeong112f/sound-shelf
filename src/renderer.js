@@ -2292,7 +2292,10 @@ function renderSoundPacks() {
   list.innerHTML = soundPackCatalog.packs.map((pack) => {
     let state = '';
     let button = `<button class="primary-button" data-pack-install="${escapeHtml(pack.id)}" ${busy || !soundPackCatalog.vaultOpen ? 'disabled' : ''}>받기</button>`;
-    if (pack.installed) {
+    if (pack.manual) {
+      state = pack.installed ? '가져온 파일 있음' : (busy === pack.id ? '가져오는 중…' : '');
+      button = `<button class="primary-button" data-pack-import="${escapeHtml(pack.id)}" ${busy || !soundPackCatalog.vaultOpen ? 'disabled' : ''}>받은 파일 가져오기</button>`;
+    } else if (pack.installed) {
       state = '받음';
       button = '';
     } else if (pack.present) {
@@ -2305,7 +2308,8 @@ function renderSoundPacks() {
     return `<div class="pack-card">
       <div>
         <h3>${escapeHtml(pack.name)}</h3>
-        <p class="pack-meta">${escapeHtml(pack.publisher)} · ${Number(pack.count).toLocaleString('ko')}개 · ${escapeHtml(pack.quality)} · ${formatPackSize(pack.approxBytes)} · ${escapeHtml(pack.licenseLabel)}</p>
+        <p class="pack-meta">${[pack.publisher, pack.count ? `${Number(pack.count).toLocaleString('ko')}개` : '', pack.quality,
+    pack.sizeNote || formatPackSize(pack.approxBytes), pack.licenseLabel].filter(Boolean).map(escapeHtml).join(' · ')}</p>
         <p>${escapeHtml(pack.description)}</p>
         ${pack.attribution ? `<p class="pack-credit">영상에 넣을 출처 표기: ${escapeHtml(pack.attribution)}</p>` : ''}
         ${pack.installed ? `<p class="pack-credit">위치: ${escapeHtml(pack.folder)}</p>` : ''}
@@ -2313,7 +2317,7 @@ function renderSoundPacks() {
       <div class="pack-actions">
         ${state ? `<span class="pack-state">${state}</span>` : ''}
         ${button}
-        <button class="subtle-button" data-pack-home="${escapeHtml(pack.id)}">소개 페이지</button>
+        <button class="subtle-button" data-pack-home="${escapeHtml(pack.id)}">${pack.manual ? '공식 페이지 열기' : '소개 페이지'}</button>
       </div>
     </div>`;
   }).join('') + (soundPackCatalog.vaultOpen ? '' : '<p class="performance-info">먼저 볼트를 열면 팩을 받을 수 있습니다.</p>');
@@ -2362,7 +2366,31 @@ async function installSoundPackWithFeedback(id) {
   }
 }
 
+async function importSoundPackWithFeedback(id) {
+  const pack = soundPackCatalog.packs.find((candidate) => candidate.id === id);
+  if (!pack || soundPackInstalling) return;
+  soundPackInstalling = id;
+  renderSoundPacks();
+  try {
+    const snapshot = await window.soundLibrary.importSoundPackFiles(id);
+    if (!snapshot) return;
+    setLibrary(snapshot);
+    const added = snapshot.scanResult?.added ?? 0;
+    const skipped = snapshot.installedPack?.skipped || [];
+    showToast(`${pack.name}: 새 사운드 ${added}개 · ${snapshot.installedPack?.folder || ''}`, 8000);
+    if (skipped.length) showToast(`가져오지 않은 항목 ${skipped.length}개: ${skipped.slice(0, 3).join(', ')}${skipped.length > 3 ? ' …' : ''}`, 12000, '#noticeToast');
+  } catch (error) {
+    showToast(`${pack.name} 가져오기 실패: ${String(error.message || error).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`, 10000, '#noticeToast');
+  } finally {
+    soundPackInstalling = null;
+    hidePackProgress();
+    await loadSoundPacks();
+  }
+}
+
 $('#packList').addEventListener('click', (event) => {
+  const importButton = event.target.closest('[data-pack-import]');
+  if (importButton) return importSoundPackWithFeedback(importButton.dataset.packImport);
   const install = event.target.closest('[data-pack-install]');
   if (install) return installSoundPackWithFeedback(install.dataset.packInstall);
   const home = event.target.closest('[data-pack-home]');
