@@ -143,6 +143,14 @@
             </div>
             <div class="tool-grid update-actions"><button id="relinkResolveBtn" class="primary-button">오프라인 클립 지금 재연결</button><label class="setting-toggle"><input id="resolveAutoRelinkToggle" type="checkbox" checked /> 파일·폴더를 옮기면 자동으로 재연결</label></div>
           </div>
+          <div class="pack-settings">
+            <div class="update-settings-title">
+              <div><span class="vault-badge">SOUND PACKS</span><h2>고품질 사운드 팩 받기</h2><p>상업적으로 써도 되는 무료 효과음 팩을 볼트의 <code>사운드 팩</code> 폴더에 내려받아 바로 등록합니다. 팩이 함께 주는 설명·쓸 곳·태그(<code>sounds.json</code>)도 검색과 '팩 정보' 칸에 그대로 들어갑니다.</p></div>
+            </div>
+            <div id="packProgress" class="update-progress hidden"><span id="packProgressBar"></span></div>
+            <p id="packProgressText" class="performance-info hidden"></p>
+            <div id="packList" class="pack-list"></div>
+          </div>
           <h2 class="settings-section-title">단축키</h2>
           <div id="shortcutList" class="shortcut-list"></div>
           <div class="library-tools">

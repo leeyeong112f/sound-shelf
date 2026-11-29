@@ -2273,7 +2273,106 @@ function openSettings() {
   state.view = 'settings';
   state.inspectorOpen = false;
   render();
+  loadSoundPacks();
 }
+
+// ---- 사운드 팩 받기 (설정) ----
+let soundPackCatalog = { vaultOpen: false, packs: [] };
+let soundPackInstalling = null;
+
+function formatPackSize(bytes) {
+  const megabytes = Number(bytes) / 1024 / 1024;
+  return megabytes >= 1000 ? `약 ${(megabytes / 1024).toFixed(1)}GB` : `약 ${Math.round(megabytes)}MB`;
+}
+
+function renderSoundPacks() {
+  const list = $('#packList');
+  if (!list) return;
+  const busy = soundPackInstalling || soundPackCatalog.packs.find((pack) => pack.installing)?.id || null;
+  list.innerHTML = soundPackCatalog.packs.map((pack) => {
+    let state = '';
+    let button = `<button class="primary-button" data-pack-install="${escapeHtml(pack.id)}" ${busy || !soundPackCatalog.vaultOpen ? 'disabled' : ''}>받기</button>`;
+    if (pack.installed) {
+      state = '받음';
+      button = '';
+    } else if (pack.present) {
+      state = '볼트에 이미 있음';
+      button = `<button class="subtle-button" data-pack-install="${escapeHtml(pack.id)}" ${busy || !soundPackCatalog.vaultOpen ? 'disabled' : ''}>한 벌 더 받기</button>`;
+    } else if (busy === pack.id) {
+      state = '받는 중…';
+      button = '';
+    }
+    return `<div class="pack-card">
+      <div>
+        <h3>${escapeHtml(pack.name)}</h3>
+        <p class="pack-meta">${escapeHtml(pack.publisher)} · ${Number(pack.count).toLocaleString('ko')}개 · ${escapeHtml(pack.quality)} · ${formatPackSize(pack.approxBytes)} · ${escapeHtml(pack.licenseLabel)}</p>
+        <p>${escapeHtml(pack.description)}</p>
+        ${pack.attribution ? `<p class="pack-credit">영상에 넣을 출처 표기: ${escapeHtml(pack.attribution)}</p>` : ''}
+        ${pack.installed ? `<p class="pack-credit">위치: ${escapeHtml(pack.folder)}</p>` : ''}
+      </div>
+      <div class="pack-actions">
+        ${state ? `<span class="pack-state">${state}</span>` : ''}
+        ${button}
+        <button class="subtle-button" data-pack-home="${escapeHtml(pack.id)}">소개 페이지</button>
+      </div>
+    </div>`;
+  }).join('') + (soundPackCatalog.vaultOpen ? '' : '<p class="performance-info">먼저 볼트를 열면 팩을 받을 수 있습니다.</p>');
+}
+
+async function loadSoundPacks() {
+  try {
+    soundPackCatalog = await window.soundLibrary.listSoundPacks();
+  } catch (error) {
+    showToast(`사운드 팩 목록을 불러오지 못했습니다: ${error.message}`, 6000);
+  }
+  renderSoundPacks();
+}
+
+function showPackProgress(percent, message) {
+  $('#packProgress').classList.remove('hidden');
+  $('#packProgressBar').style.width = `${Math.max(0, Math.min(100, Number(percent) || 0))}%`;
+  $('#packProgressText').textContent = message || '';
+  $('#packProgressText').classList.toggle('hidden', !message);
+}
+
+function hidePackProgress() {
+  $('#packProgress').classList.add('hidden');
+  $('#packProgressText').classList.add('hidden');
+}
+
+async function installSoundPackWithFeedback(id) {
+  const pack = soundPackCatalog.packs.find((candidate) => candidate.id === id);
+  if (!pack || soundPackInstalling) return;
+  const note = pack.attribution ? '\n\n이 팩은 CC BY 4.0 입니다. 영상에 쓰면 출처 표기가 필요합니다.' : '';
+  if (!window.confirm(`${pack.name} (${formatPackSize(pack.approxBytes)}) 을 볼트의 "${pack.folder}" 에 받을까요?${note}`)) return;
+  soundPackInstalling = id;
+  renderSoundPacks();
+  showPackProgress(0, `${pack.name} 받을 준비 중`);
+  try {
+    const snapshot = await window.soundLibrary.installSoundPack(id);
+    setLibrary(snapshot);
+    const added = snapshot.scanResult?.added ?? 0;
+    showToast(`${pack.name} 을 받았습니다 · 새 사운드 ${added}개 · ${snapshot.installedPack?.folder || ''}`, 8000);
+  } catch (error) {
+    showToast(`${pack.name} 받기 실패: ${String(error.message || error).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`, 10000, '#noticeToast');
+  } finally {
+    soundPackInstalling = null;
+    hidePackProgress();
+    await loadSoundPacks();
+  }
+}
+
+$('#packList').addEventListener('click', (event) => {
+  const install = event.target.closest('[data-pack-install]');
+  if (install) return installSoundPackWithFeedback(install.dataset.packInstall);
+  const home = event.target.closest('[data-pack-home]');
+  if (home) window.soundLibrary.openSoundPackHomepage(home.dataset.packHome);
+});
+
+window.soundLibrary.onPackProgress(({ phase, percent, message }) => {
+  if (phase === 'done') return;
+  showPackProgress(percent, message);
+});
 
 async function insertSelectedIntoResolve() {
   const sound = selectedSound();
