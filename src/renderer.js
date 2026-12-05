@@ -235,7 +235,7 @@ function filteredSounds() {
     } else if (state.filter.startsWith('category:')) {
       const selectedPath = state.filter.slice(9);
       const soundPath = sound.categoryPath || sound.category || '미분류';
-      if (soundPath !== selectedPath) return false;
+      if (soundPath !== selectedPath && !soundPath.startsWith(`${selectedPath}/`)) return false;
     }
     if (state.tagFilters.size) {
       const soundTagKeys = new Set((sound.tags || []).map(normalizedTagKey));
@@ -401,7 +401,27 @@ function buildCategoryTree(paths) {
   return root;
 }
 
-function renderCategoryNodes(nodes, depth = 0) {
+// 폴더별 사운드 수를 한 번에 집계한다. direct = 그 폴더에 직접 든 수, total = 하위 폴더 포함 합계.
+function categorySoundCounts() {
+  const direct = new Map();
+  const total = new Map();
+  state.sounds.forEach((sound) => {
+    const soundPath = sound.categoryPath || sound.category || '미분류';
+    direct.set(soundPath, (direct.get(soundPath) || 0) + 1);
+    let currentPath = '';
+    String(soundPath).split('/').filter(Boolean).forEach((name) => {
+      currentPath = currentPath ? `${currentPath}/${name}` : name;
+      total.set(currentPath, (total.get(currentPath) || 0) + 1);
+    });
+  });
+  return { direct, total };
+}
+
+function categoryHasChildren(categoryPath) {
+  return state.categoryPaths.some((category) => category.startsWith(`${categoryPath}/`));
+}
+
+function renderCategoryNodes(nodes, depth = 0, counts = categorySoundCounts()) {
   const orderIndex = new Map(state.categoryOrder.map((category, index) => [category, index]));
   return [...nodes.values()]
     .sort((a, b) => {
@@ -413,16 +433,17 @@ function renderCategoryNodes(nodes, depth = 0) {
       const hasChildren = node.children.size > 0;
       const collapsed = state.collapsedCategories.has(node.path);
       const active = state.filter === `category:${node.path}` ? 'active' : '';
-      const count = state.sounds.filter((sound) => {
-        const soundPath = sound.categoryPath || sound.category || '미분류';
-        return soundPath === node.path;
-      }).length;
-      const children = hasChildren && !collapsed ? renderCategoryNodes(node.children, depth + 1) : '';
+      const count = counts.total.get(node.path) || 0;
+      const directCount = counts.direct.get(node.path) || 0;
+      const countTitle = !hasChildren ? `${count}개`
+        : directCount ? `이 폴더 ${directCount}개 · 하위 폴더 포함 ${count}개`
+          : `하위 폴더 포함 ${count}개`;
+      const children = hasChildren && !collapsed ? renderCategoryNodes(node.children, depth + 1, counts) : '';
       return `<div class="category-tree-node">
         <div class="category-tree-row ${active} ${state.selectedCategories.has(node.path) ? 'multi-selected' : ''} ${state.categoryKeyboardMode && state.categoryKeyboardPath === node.path ? 'keyboard-focused' : ''}" data-category-row="${escapeHtml(node.path)}" draggable="true">
           <button class="tree-toggle ${hasChildren ? '' : 'empty'}" data-category-toggle="${escapeHtml(node.path)}" ${hasChildren ? `aria-expanded="${!collapsed}" title="하위 폴더 ${collapsed ? '펼치기' : '접기'}"` : 'disabled'}>${hasChildren ? (collapsed ? '▶' : '▼') : ''}</button>
           <button class="tree-label" data-category="${escapeHtml(node.path)}" title="${escapeHtml(node.path)}">${escapeHtml(node.name)}</button>
-          <b>${count}</b>
+          <b title="${countTitle}">${count}</b>
         </div>${children ? `<div class="category-tree-children">${children}</div>` : ''}
       </div>`;
     }).join('');
@@ -533,7 +554,7 @@ function renderList() {
     : state.tagFilters.size ? [...state.tagFilters].map((tag) => `#${tag}`).join(' + ')
     : state.filter === 'all' ? '모든 사운드'
     : state.filter === 'favorites' ? '즐겨찾기'
-      : state.filter.slice(9);
+      : `${state.filter.slice(9)}${categoryHasChildren(state.filter.slice(9)) ? ' · 하위 폴더 포함' : ''}`;
   $('#viewTitle').textContent = filterName;
   $('#resultSummary').textContent = `${sounds.length.toLocaleString()}개의 사운드`;
   const showLoading = state.loading && state.sounds.length === 0;
